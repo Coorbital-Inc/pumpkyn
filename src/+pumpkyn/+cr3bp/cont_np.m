@@ -67,7 +67,7 @@ tau_n = tau0/2;
  PHI0 = eye(6);
 for iter=1:100
     %Propagate orbit for half period:
-    [~,x] = pumpkyn.cr3bp.prop([0 tau_n],[x0(:); PHI0(:)],mu);
+    [~,x] = pumpkyn.cr3bp.prop([0 tau_n],[x0(:); PHI0(:)]',mu);
       PHI = reshape(x(end,7:42),[6 6]);
        DF =  [PHI(4,1),PHI(4,3),PHI(4,5);  %xDot == 0
               PHI(6,1),PHI(6,3),PHI(6,5);  %zDot == 0
