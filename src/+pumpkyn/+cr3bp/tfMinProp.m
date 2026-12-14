@@ -1,10 +1,8 @@
-function [tau,y,Hf,dHdy] = tfMinProp(tf,y0,Tmax,c,muStar)
+function [tau,y,Hf,dHdy] = tfMinProp(tf,y0,Tmax,c,muStar,fullBurn)
 %% Purpose:
 %
-%  This routine will use event detection to stop and restart integration
-%  when a switch point in tfMinEoM is detected.  This is the most accurate
-%  and MATLAB-native way to detect a sign change in the switching function
-%  S.
+%  Propagate the CR3BP states, costates and optional STM. Stop at each
+%  thrust switch and correct the STM for the change in switching time.
 %
 %% Inputs:
 %
@@ -23,15 +21,21 @@ function [tau,y,Hf,dHdy] = tfMinProp(tf,y0,Tmax,c,muStar)
 %                                                   lambda_m 
 %
 %  Tmax                     double                  Maximum Thrust
-%                                                   Magnitude (N)
+%                                                   Magnitude (ND)
 %
 %  c                        double                  Exhaust Velocity
-%                                                   (c = Isp*g0) of
-%                                                   specific impulse
+%                                                   c = Isp*g0 (ND)
 %
 %  muStar                   double                  Mass Ratio of
 %                                                   two primaries
 %                                                   muStar = m2/(m1+m2)
+%
+%  fullBurn                 logical                 Force full thrust for
+%                                                   tfMin (default false)
+%
+%  Append PHI(:) to y0 for the full STM or selected columns (14 x K).
+%  The propagated columns are returned in y(:,15:end).
+%
 %% Outputs:
 %
 %  tau                      [N  x 1]                Dimensionless Time
@@ -87,37 +91,53 @@ if nargin == 0
      return;
 end
 
-     opts = odeset('RelTol',1e-10,'AbsTol',1e-12,'Events',@eventFunc);
-        y = y0(:)';
-      tau = 0;
-    count = 0;
-  while tau(end) < tf
-        if count > 0
-            %disp('switching');
-        end
-        [tau_t,y_t] = ode45(@pumpkyn.cr3bp.tfMinEoM, [tau(end) tf], y(end,:)',opts,Tmax,c,muStar);
-                tau = [tau; tau_t(2:end)];      %#ok<AGROW>
-                  y = [y; y_t(2:end,:)];        %#ok<AGROW>
-              count = count+1;
-  end
+if nargin < 6, fullBurn = false; end
 
-%% Re-compute the Final Hamiltonian and it's partial derivatives:
-          yf = y(end,:)';
-   if size(yf,1) < 210
-         PHI = eye(14);
-          yf = [yf; PHI(:)];
-   end
- [~,Hf,dHdy] = pumpkyn.cr3bp.tfMinEoM(tau(end),yf,Tmax,c,muStar);
+%% Propagate each burn or coast arc to the next switch or final time:
+opts = odeset('RelTol',1e-13,'AbsTol',1e-15,'Refine',1);
+if ~fullBurn
+    opts = odeset(opts,'Events',@eventFunc);
+end
+   u = fullBurn || c*norm(y0(11:13))/y0(7) + y0(14) >= 0;
+ tau = 0;
+   y = y0(:)';
+while true
+    [t,Y,te] = ode89(@pumpkyn.cr3bp.tfMinEoM,[tau(end) tf],y(end,:)',opts,Tmax,c,muStar,u);
+    tau = [tau; t(2:end)]; %#ok<AGROW>
+      y = [y; Y(2:end,:)]; %#ok<AGROW>
+    if fullBurn || isempty(te) || te(end) ~= t(end) || t(end) == tf || t(end) == t(1)
+        break;
+    end
+
+    %Correct the STM for the change in switching time (saltation matrix):
+    % n = dS/dy, f1 and f2 are the state derivatives before and after the switch.
+    if numel(y0) > 14
+          q = y(end,1:14)';
+          p = norm(q(11:13));
+          n = zeros(1,14);
+        n([7 11:14]) = [-c*p/q(7)^2, c*q(11:13)'/(q(7)*p), 1];
+         f1 = pumpkyn.cr3bp.tfMinEoM(t(end),q,Tmax,c,muStar,u);
+         f2 = pumpkyn.cr3bp.tfMinEoM(t(end),q,Tmax,c,muStar,~u);
+        PHI = reshape(y(end,15:end),14,[]);
+        PHI = PHI + (f2-f1)*(n*PHI)/(n*f1);
+        y(end,15:end) = PHI(:)';
+    end
+    u = ~u;
 end
 
+%% Re-compute the final Hamiltonian and its partial derivatives:
+if nargout > 2
+    [~,Hf,dHdy] = pumpkyn.cr3bp.tfMinEoM(tau(end),y(end,1:14)',Tmax,c,muStar,u);
+end
+end
 
-function [value, isterminal, direction] = eventFunc(~,y,~,c,~)
-             m = y(7);
-      lambda_v = y(11:13);
-      lambda_m = y(14);
-             S = -norm(lambda_v)*c/m - lambda_m;
-         value = S;
-    isterminal = 1;   % stop the integration
-    direction  = 0;   % any direction
+function [value,isterminal,direction] = eventFunc(~,y,~,c,~,u)
+%----------------------------------------------------------------------
+%  EVENTFUNC  Stop integration when the minimum-time throttle changes.
+%  Detect only the next crossing to avoid triggering again on restart.
+%----------------------------------------------------------------------
+       value = c*norm(y(11:13))/y(7) + y(14);
+  isterminal = 1;
+   direction = 1-2*u;     % Burn to coast (-1), coast to burn (+1)
 end
 

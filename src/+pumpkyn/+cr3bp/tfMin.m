@@ -1,83 +1,41 @@
-function sol_lambda0_tf = tfMin(rv0,rvf,lambda0_tf,Tmax,c,muStar,solverType)
+function [sol_lambda0_tf,converged] = tfMin(rv0,rvf,lambda0_tf,Tmax,c,muStar,solverType)
 %% Purpose:
 %
-%   Solves a minimum-time transfer between two rotating-frame states in the
-%   circular restricted three-body problem (CR3BP) using Pontryagin's
-%   Minimum Principle (PMP) and a single-arc shooting method w an analytic
-%   Jacobian derived from the propagated State Transition Matrix (STM).
-%
-%   The decision vector is x = [lambda0; tf], where lambda0 are the seven
-%   initial costates (lambda_r[3], lambda_v[3], lambda_m) and tf is the
-%   (dimensionless) final time. The solver enforces the terminal conditions:
-%       r(tf) - r_f = 0,
-%       v(tf) - v_f = 0,
-%       lambda_m(tf) = 0,
-%              H(tf) = 0,          (free-final-time transversality)
-%   by solving R(x) = 0 with FSOLVE (trust-region-dogleg). The residual
-%   Jacobian dR/dx is assembled analytically using the final STM and dH/dy.
-%
-%  ASSUMPTIONS / NOTES:
-%
-% • States are nondimensional CR3BP rotating-frame variables; mass is ND.
-% • Control law uses min-time PMP (throttle & direction from switching fun).
-% • For bang–bang solutions w switching, improve accuracy via event detect
-%   and restarting integration @ switches.
-% • Good initial guesses matter; thrust continuation (reduce Tmax gradually)
-%   typically improves robustness.
+%  Solve a single-arc minimum-time CR3BP transfer between two fixed
+%  rotating-frame states. Free final mass implies lambda_m(tf) = 0 and
+%  lambda_m(t) >= 0, so the optimal throttle is one. Solve for the flight
+%  time and direction of [lambda_r;lambda_v] (six unknowns)
+%  with an analytic STM, then recover lambda_m(0) and the scale from H = 0.
 %
 %% Inputs:
 %
-%  rv0                      [1 x 6]                 Initial Pos/Vel @
-%                                                   t = 0, dimensionless
-%
-%  rvf                      [1 x 6]                 Final Pos/Vel @
-%                                                   t = tf, dimensionless
-%
-%  lambda0_tf               [8 x 1]                 Init guess of costates
-%                                                   and final time of
-%                                                   flight (dimensionless)
-%                                                   lambda_r [x,y,z]
-%                                                   lambda_v [x,y,z]
-%                                                   lambda_m [double]
-%                                                   tf       [double]
-%
-%
-%  tf                       double                  Dimensionless Time
-%                                                   corresponding to time
-%                                                   of flight
-%
-%  Tmax                     double                  Maximum Thrust
-%                                                   Magnitude (ND)
-%
-%  c                        double                  Exhaust Velocity
-%                                                   (c = Isp*g0) of
-%                                                   specific impulse
-%
-%  muStar                   double                  Mass Ratio of
-%                                                   two primaries
-%                                                   muStar = m2/(m1+m2)
-%
-%
-%  solverType               string                  Numerical solver
-%                                                   options:
-%                                                   {'fsolve'}
+%  rv0, rvf                 [1 x 6]                 Initial/final [r,v] (ND)
+%  lambda0_tf               [8 x 1]                 Initial guess (ND)
+%                                                   [lambda_r;lambda_v;
+%                                                    lambda_m;tf]. Entry 7
+%                                                   is recomputed.
+%  Tmax                     scalar or vector        Thrust (ND), m0 = 1.
+%                                                   For continuation, start
+%                                                   at the seed thrust and
+%                                                   end at the desired thrust.
+%  c                        double                  Exhaust velocity (ND)
+%  muStar                   double                  m2/(m1+m2)
+%  solverType               string                  'fsolve' (default) or
 %                                                   'lsqnonlin'
-%
 %
 %% Outputs:
 %
-% sol_lambda0_tf               [8 x 1]              solved costates
-%                                                   and final time of
-%                                                   flight (dimensionless)
-%                                                   lambda_r [x,y,z]
-%                                                   lambda_v [x,y,z]
-%                                                   lambda_m [double]
-%                                                   tf       [double]
+%  sol_lambda0_tf           [8 x 1]                 [lambda_r;lambda_v;
+%                                                    lambda_m;tf] (ND)
+%                                                   at the last thrust tried.
+%                                                   If unsolved, return the
+%                                                   last tested direction and
+%                                                   time with lambda_m(0)
+%                                                   recovered from that arc.
+%  converged                logical                 All terminal conditions
+%                                                   met at requested thrust.
 %
-%                                                   corresponds to:
-%                                                   and rv(tf) - rvf = 0
-%                                                       lambda_m(tf) = 0
-%                                                              H(tf) = 0
+%  Example: x = pumpkyn.cr3bp.tfMin(rv0,rvf,x0,linspace(T0,Tf,21),c,muStar);
 %
 %% Revision History:
 %  Darin C. Koblick                                          (c) 10/29/2025
@@ -112,7 +70,7 @@ if nargin == 0
           20.2103357875488
           15.3190846824972];
 
- sol_lambda0_tf = pumpkyn.cr3bp.tfMin(rv0,rvf, ...
+ [sol_lambda0_tf,converged] = pumpkyn.cr3bp.tfMin(rv0,rvf, ...
                    lambda0_tf,Tmax,c,muStar,'fsolve');
    %Take the solution and re-compute the trajectory: 
        [tau,rv] = pumpkyn.cr3bp.tfMinProp(sol_lambda0_tf(8), ...
@@ -144,125 +102,104 @@ if nargin == 0
      return;
 end
 
-if ~exist('solverType','var')
-    solverType = 'fsolve';
-end
+if nargin < 7 || isempty(solverType), solverType = 'fsolve'; end
+opts = optimoptions(solverType,'Display','iter','SpecifyObjectiveGradient',true, ...
+    'FunctionTolerance',1e-14,'StepTolerance',1e-12,'OptimalityTolerance',1e-7, ...
+    'MaxIterations',50,'ScaleProblem','jacobian');
 
-%Minimum Time Problem:
-% Find (lambda_i, tf) such that [x(tf),lambda(tf)]' satisfies
-%   r(tf) - rf = 0
-%   v(tf) - vf = 0
-% lambda_m(tf) = 0
-%       Ht(tf) = 0
-%
-% Use a multi-variable shooting method to solve this problem, we have 8 
-% equations and 8 unknowns.
-%                                   
-                  m0 = 1;
-if strcmpi(solverType,'fsolve')
-               opts = optimoptions('fsolve','Display','iter', ...
-                                   'FunctionTolerance',(1e-12)^2, ...
-                                   'OptimalityTolerance',1e-12, ...
-                                   'StepTolerance',1e-12, ...
-                                   'FiniteDifferenceStepSize',1e-12, ...
-                                   'MaxFunctionEvaluations',1e3, ...
-                                   'MaxIterations',1e3, ...
-                                   'SpecifyObjectiveGradient',true, ...
-                                   'FiniteDifferenceType','central', ...
-                                   'ScaleProblem', 'jacobian', ...
-                                   'Algorithm','trust-region-dogleg');
-%Use fsolve to determine the 7 costates and final time of flight:
-[sol_lambda0_tf] = fsolve(@(x)shootingResidual(x,rv0(:),m0,rvf(:),Tmax,c,muStar), ...
-                  lambda0_tf(:),opts);
-elseif strcmpi(solverType,'lsqnonlin')
-opts = optimoptions('lsqnonlin','Display','iter', ...
-                     'FunctionTolerance',(1e-12)^2, ...
-                     'OptimalityTolerance',1e-12, ...
-                     'StepTolerance',1e-12, ...
-                     'FiniteDifferenceStepSize',1e-12, ...
-                     'MaxFunctionEvaluations',1e3, ...
-                     'MaxIterations',1e3, ...
-                     'SpecifyObjectiveGradient',true, ...
-                     'FiniteDifferenceType','central', ...
-                     'ScaleProblem', 'jacobian', ...
-                     'Algorithm','trust-region-reflective', ...
-                     'InitDamping',1e-2);
-              dV = pumpkyn.cr3bp.minDeltaV(rv0(:)',rvf(:)',muStar);
-           tfMin = dV/Tmax;
-              LB = [-1000,-1000,-1000,-1000,-1000,-1000, -100, tfMin]';
-              UB = [+1000,+1000,+1000,+1000,+1000,+1000, +100, tfMin*100]';
-[sol_lambda0_tf] = lsqnonlin(@(x)shootingResidual(x,rv0(:),m0,rvf(:),Tmax, ...
-                   c,muStar),lambda0_tf(:),LB,UB,[],[],[],[],[],opts);
-end
+%% Fix the largest costate to remove the arbitrary positive scale:
+converged = false;
+    x = lambda0_tf(:);
+   tf = x(8);
+  lam = x(1:6);
+[~,k] = max(abs(lam));
+  idx = setdiff(1:6,k);
+ PHI0 = eye(14);
+ PHI0 = PHI0(:,[idx+7 7]);    %Five free costates and initial mass
 
-end
-
-
-function [R, J] = shootingResidual(x, rv0, m0, rvf, Tmax, c, muStar)
-%----------------------------------------------------------------------
-%  SHOOTINGRESIDUAL  Analytic residual and Jacobian for indirect CR3BP
-%
-%  Inputs:
-%         x = [lambda0(7x1); tf]       initial costates + final time
-%
-%       rv0 = [1 x 6]                  initial pos/vel states
-%
-%        m0 = double                   initial mass
-%
-%       rvf = [1 x 6]                  final pos/vel states
-%
-%       Tmax = double                  Max acceleration
-%
-%          c = double                  Exhuast Velocity
-%
-%     muStar = double                  Mass ratio of primary bodies
-%                                      muStar = m2/(m1+m2)
-%
-%  Outputs:
-%     R  = residual vector for fsolve
-%     J  = analytic Jacobian  dR/dx  (optional)
-%----------------------------------------------------------------------
-      x = x(:);
-lambda0 = x(1:7);                          %Initial costates
-     tf = x(8);                            %Final Time
-
-% --- initial augmented state + STM ---
-  y0_aug = [rv0(:); m0; lambda0(:)];
-
-  if nargout > 1
-    PHI0 = eye(14);
-  y0_aug = [y0_aug; PHI0(:)];
-  end
-% --- integrate augmented EOM + STM ---
-   [~,Y_aug] = pumpkyn.cr3bp.tfMinProp(tf,y0_aug,Tmax,c,muStar);
-% --- extract final state and STM ---
-        yf   = Y_aug(end,1:14).';
-[Ff,Hf,dHdy] = pumpkyn.cr3bp.tfMinEoM(tf, yf, Tmax, c, muStar);
-
-% --- build residual vector --------------------------------------------
-R = [ yf(1:6) - rvf(:);                                  % Δr(tf) Δv(tf)
-      yf(14);                                            %  λ_m(tf) = 0
-      Hf ];                                              %  H(tf) = 0
-
-    if nargout > 1
-        %------------------------------------------------------------------
-        %  Analytic Jacobian via STM
-        %------------------------------------------------------------------
-              PHI_f = reshape(Y_aug(end,15:210),14,14);
-        % Derivatives wrt initial costates λ0 (columns 8:14)
-        dxf_dlam0   = PHI_f(1:6, 8:14);                 % ∂(r,v)/∂λ0
-        dlmm_dlam0  = PHI_f(14,  8:14);                 % ∂λ_m/∂λ0
-        dH_dlam0    = dHdy * PHI_f(:, 8:14);            % ∂H/∂λ0   [1 x 7]
-    
-        % Derivatives wrt final time tf (chain rule: dy/dtf = F(yf))
-        dxdtf   = Ff(1:6);                            % ∂(r,v)/∂tf
-        dlmmdtf = Ff(14);                             % ∂λ_m/∂tf
-        dHdtf   = dHdy*Ff;                            % ∂H/∂tf   [1 x 1]
-    
-        % Assemble full Jacobian dR/d[λ0, tf] [8 x 8]
-        J = [ dxf_dlam0 , dxdtf;
-              dlmm_dlam0, dlmmdtf;
-              dH_dlam0  , dHdtf ];
+%% Single-arc shooting with optional thrust continuation:
+for i = 1:numel(Tmax)
+    T = Tmax(i);
+    if i > 1
+        %Predict the new costates and time from the previous STM.
+        %Increasing T is equivalent to decreasing the initial mass.
+        step = (J(1:6,1:6)\J(1:6,7))*log(T/Tmax(i-1));
+        lam(idx) = lam(idx) + step(1:5);
+        tf = tf + step(6);
     end
 
+    %Use the log of propellant mass / final mass to keep 0 < tf < c/T.
+    f = min(max(tf*T/c,eps),1-eps);
+    z = [lam(idx); log(f/(1-f))];
+    %Constrain m0 = 1 so the returned Jacobian includes dR/dm0.
+    if i < numel(Tmax), z(7) = 1; end
+    if strcmpi(solverType,'fsolve')
+        [z,R,flag,~,J] = fsolve(@shootingResidual,z,opts);
+    else
+        [z,~,R,flag,~,~,J] = lsqnonlin(@shootingResidual,z,[],[],opts);
+    end
+    fprintf('Tmax = %.8g ND, exitflag = %d, max residual = %.3g ND\n',T,flag,norm(R,inf));
+    if norm(R,inf) > 1e-8, return; end
+    lam(idx) = z(1:5);
+    tf = (c/T)/(1+exp(-z(6)));
+    if i < numel(Tmax)
+        J(:,6) = J(:,6)/(tf*(1-tf*T/c));
+    end
+end
+
+%% Recover lambda_m(0) from lambda_m(tf) = 0, then scale for H(tf) = 0:
+[~,Y,Hf] = pumpkyn.cr3bp.tfMinProp(tf,[rv0(:);1;lam;0],T,c,muStar,true);
+      lm = -Y(end,14);
+   scale = 1-Hf+lm*T/c;
+if scale <= 0, return; end
+  lambda = [lam;lm]/scale;
+
+%Verify all eight terminal conditions on one continuous propagation:
+  [t,Y,Hf] = pumpkyn.cr3bp.tfMinProp(tf,[rv0(:);1;lambda],T,c,muStar);
+         R = [Y(end,1:6)'-rvf(:);Y(end,14);Hf];
+ converged = t(end) == tf && norm(R,inf) < 1e-8;
+if converged, sol_lambda0_tf = [lambda;tf]; end
+
+    function [res,jac] = shootingResidual(trial)
+    %----------------------------------------------------------------------
+    %  SHOOTINGRESIDUAL  Analytic residual and Jacobian for indirect CR3BP
+    %
+    %  Inputs:
+    %       trial    Five free costates, log of propellant / final mass
+    %                and initial mass for thrust continuation
+    %       lam,idx  Initial costates and indices of free components
+    %       rv0,rvf  Initial and final position/velocity (ND)
+    %       T,c      Maximum thrust and exhaust velocity (ND)
+    %       muStar   Mass ratio of primary bodies
+    %
+    %  Outputs:
+    %       res      Terminal position/velocity residuals
+    %       jac      Analytic Jacobian from the propagated STM
+    %----------------------------------------------------------------------
+        %Initial augmented state and STM:
+          m0 = 1;
+        if numel(trial) == 7, m0 = trial(7); end
+          l0 = lam;
+     l0(idx) = trial(1:5);
+         tof = (c/T)/(1+exp(-trial(6)));
+          y0 = [rv0(:);m0;l0;0;PHI0(:)];
+
+        %Integrate the equations of motion and extract the final state:
+        [tau,states] = pumpkyn.cr3bp.tfMinProp(tof,y0,T,c,muStar,true);
+           yf = states(end,1:14)';
+          res = yf(1:6)-rvf(:);
+        if tau(end) < tof, res(:) = 1e6; end
+
+        %Return the last trial even when the solver rejects its final step:
+        sol_lambda0_tf = [l0;-yf(14);tof];
+
+        %Analytic Jacobian wrt the free costates and transformed final time:
+        PHI = reshape(states(end,15:end),14,6);
+         Ff = pumpkyn.cr3bp.tfMinEoM(tof,yf,T,c,muStar,true);
+        jac = [PHI(1:6,1:5), Ff(1:6)*(tof*(1-tof*T/c))];
+        if numel(trial) == 7
+            res = [res;m0-1];
+            jac = [jac,PHI(1:6,6);zeros(1,6),1];
+        end
+    end
 end
