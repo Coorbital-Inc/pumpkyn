@@ -40,7 +40,7 @@ function [sol_lambda0_tf,converged] = tfMin(rv0,rvf,lambda0_tf,Tmax,c,muStar,sol
 %                                                    lambda_m;tf] (ND)
 %                                                   at the last thrust tried.
 %                                                   If unsolved, return the
-%                                                   last tested direction and
+%                                                   best target-state fit and
 %                                                   time with lambda_m(0)
 %                                                   recovered from that arc.
 %  converged                logical                 All terminal conditions
@@ -144,6 +144,8 @@ w = []; u = []; target = []; p = [];  %Current point, step and continuation para
 sol_lambda0_tf = x;
 for i = 1:numel(Tmax)
     goal = Tmax(i);
+    bestResnorm = inf;
+    bestSeed = sol_lambda0_tf;
     x = sol_lambda0_tf;
     if i > 1
         [sol_lambda0_tf,converged] = follow(x,Tmax(i-1));
@@ -154,6 +156,7 @@ for i = 1:numel(Tmax)
     end
     if ~converged, [sol_lambda0_tf,converged] = restart(x); end
     if ~converged
+        sol_lambda0_tf = bestSeed;
         fprintf('STOP   Could not verify T = %.10g ND.\n',goal);
         return;
     elseif isscalar(Tmax)
@@ -365,7 +368,7 @@ end
             center = [lam/norm(lam);z0(6:7)];
         end
         S = eye(numel(z0));   %Solve for scaled increments about z0.
-        opts = optimoptions(method,'Display','off','SpecifyObjectiveGradient',true, ...
+        opts = optimoptions(method,'Display','Iter','SpecifyObjectiveGradient',true, ...
             'FunctionTolerance',1e-14,'StepTolerance',1e-12,'OptimalityTolerance',1e-12, ...
             'MaxIterations',maxIter);
         if method == "fsolve"
@@ -431,8 +434,13 @@ end
             res = yf(1:6)-rvf(:);
             if tau(end) < time, res(:) = 1e6; end
 
-            %Return the last trial even when the solver rejects its final step:
             sol = [l0;-yf(14);time];
+            %Compare all attempts against the real endpoint before continuation offsets.
+            resnorm = res'*res;
+            if burn == goal && tau(end) == time && resnorm < bestResnorm
+                bestResnorm = resnorm;
+                bestSeed = sol;
+            end
 
             %Analytic Jacobian wrt the free costates and transformed final time:
             stm = reshape(arc(end,15:end),14,[]);
